@@ -91,39 +91,43 @@ static int valuta_lavoratore(worker_args_t *w, role_t ruolo, int fase_ordine) {
     param_bucket_t *tr = w->info.traits;
     int bonus = 0;
 
-    // 1. CALCOLO BONUS (Abilità per Profit, Tratti/Attitudini per Reputation)
+    // 1. CALCOLO BONUS (Abilità pure per Profit, Tratti puri per Reputation)
     if (w->strategia == STRATEGY_PROFIT) {
         switch (ruolo) {
-            case ROLE_WAITER:     bonus = sk[SKILL_WAITER] * 35; break;
-            case ROLE_COOK:       bonus = sk[SKILL_COOK] * 35;   break;
-            case ROLE_CASHIER:    bonus = sk[SKILL_CASHIER] * 35; break;
+            case ROLE_WAITER:     bonus = sk[SKILL_WAITER] * 80; break;
+            case ROLE_COOK:       bonus = sk[SKILL_COOK] * 80;   break;
+            case ROLE_CASHIER:    bonus = sk[SKILL_CASHIER] * 80; break;
             case ROLE_HELPER:
-            case ROLE_DISHWASHER: bonus = sk[SKILL_HELPER] * 35; break;
+            case ROLE_DISHWASHER: bonus = sk[SKILL_HELPER] * 70; break;
             default: break;
         }
-        bonus += tr[TRAIT_RESISTANCE] * 6;
+        bonus += tr[TRAIT_RESISTANCE] * 8;
     } else { // STRATEGY_REPUTATION
         switch (ruolo) {
             case ROLE_WAITER:
                 if (fase_ordine) {
-                    bonus = (tr[TRAIT_PATIENCE] * 30) + (tr[TRAIT_PROFESSIONALITY] * 25) + (sk[SKILL_WAITER] * 2);
+                    bonus = (tr[TRAIT_PATIENCE] * 60) + (tr[TRAIT_PROFESSIONALITY] * 45);
+                    if (tr[TRAIT_PATIENCE] == PARAM_LOW) bonus -= 120;
                 } else {
-                    bonus = (tr[TRAIT_PROFESSIONALITY] * 20) + (sk[SKILL_WAITER] * 10) + (tr[TRAIT_RESISTANCE] * 4);
+                    bonus = (tr[TRAIT_PROFESSIONALITY] * 60) + (tr[TRAIT_PATIENCE] * 20) + (tr[TRAIT_RESISTANCE] * 5);
+                    if (tr[TRAIT_PROFESSIONALITY] == PARAM_LOW) bonus -= 120;
                 }
                 break;
 
             case ROLE_COOK:
-                bonus = (tr[TRAIT_PROFESSIONALITY] * 35) + (sk[SKILL_COOK] * 5);
+                bonus = (tr[TRAIT_PROFESSIONALITY] * 70) + (tr[TRAIT_RESISTANCE] * 5);
+                if (tr[TRAIT_PROFESSIONALITY] == PARAM_LOW) bonus -= 130;
                 break;
 
             case ROLE_CASHIER:
-                bonus = (tr[TRAIT_SOCIABILITY] * 40) + (sk[SKILL_CASHIER] * 4);
+                bonus = (tr[TRAIT_SOCIABILITY] * 75) + (tr[TRAIT_PATIENCE] * 15);
+                if (tr[TRAIT_SOCIABILITY] == PARAM_LOW) bonus -= 130;
                 break;
 
             case ROLE_HELPER:
             case ROLE_DISHWASHER:
-                bonus = (sk[SKILL_HELPER] * 12) + (tr[TRAIT_RESISTANCE] * 5)
-                        - (tr[TRAIT_PATIENCE] + tr[TRAIT_SOCIABILITY]) * 5;
+                bonus = (sk[SKILL_HELPER] * 20) + (tr[TRAIT_RESISTANCE] * 10)
+                        - (tr[TRAIT_PATIENCE] + tr[TRAIT_SOCIABILITY] + tr[TRAIT_PROFESSIONALITY]) * 12;
                 break;
 
             default: break;
@@ -133,9 +137,9 @@ static int valuta_lavoratore(worker_args_t *w, role_t ruolo, int fase_ordine) {
     // 2. CALCOLO MALUS STANCHEZZA
     int malus = 0;
     if (w->fatigue[ruolo] == LVL_LOW) {
-        malus = (tr[TRAIT_RESISTANCE] == PARAM_LOW) ? 40 : 18;
+        malus = (tr[TRAIT_RESISTANCE] == PARAM_LOW) ? 35 : 15;
     } else if (w->fatigue[ruolo] == LVL_MED) {
-        malus = 120;
+        malus = (w->strategia == STRATEGY_PROFIT) ? 70 : 125;
     }
 
     return bonus - malus;
@@ -152,8 +156,17 @@ void* worker_thread(void *arg) {
     w->table_cursor = (n_tables > 0) ? (w->id % n_tables) : 0;
     memset(w->fatigue, LVL_NONE, sizeof(w->fatigue));
 
-    useconds_t sleep_us = (w->speed > 0) ? (10000 / w->speed) : 1000;
-    if (sleep_us < 100) sleep_us = 100;
+    // Profit ultra-reattivo; Reputation con pacing più calmo anche a speed=1000
+    useconds_t sleep_us;
+    if (w->strategia == STRATEGY_PROFIT) {
+        sleep_us = (w->speed > 0) ? (4000 / w->speed) : 500;
+        if (sleep_us < 40) sleep_us = 40;
+    } else {
+        sleep_us = (w->speed > 0) ? (35000 / w->speed) : 2000;
+        if (sleep_us < 180) sleep_us = 180;
+    }
+
+    int cash_wait_ticks = 0;
 
     while (instance_running) {
         // 1. Aggiorna stanchezza
@@ -164,22 +177,32 @@ void* worker_thread(void *arg) {
             }
         }
 
+        // Anti-starvation cassa a fine turno
+        if (w->cashdesk->pending_payments > 0 && w->blackboard->cashier == -1) {
+            cash_wait_ticks++;
+        } else {
+            cash_wait_ticks = 0;
+        }
+        int cash_starving = (cash_wait_ticks > 15);
+
         // 2. Mantiene il compito corrente finché attivo
+        int max_ticks = (w->strategia == STRATEGY_PROFIT) ? 90 : 40;
         int keep_task = 0;
-        if (w->current_role != ROLE_NONE && w->task_ticks < 60 && w->fatigue[w->current_role] < LVL_MED) {
+        if (w->current_role != ROLE_NONE && w->task_ticks < max_ticks && w->fatigue[w->current_role] < LVL_MED) {
             switch (w->current_role) {
                 case ROLE_COOK:       keep_task = (w->kitchen->clean_plates > LVL_NONE) && kitchen_has_work(w); break;
                 case ROLE_CASHIER:    keep_task = (w->cashdesk->pending_payments > 0); break;
-                case ROLE_DISHWASHER: keep_task = (w->task_ticks < 40) && (w->kitchen->clean_plates < LVL_HIGH); break;
+                case ROLE_DISHWASHER: keep_task = (w->task_ticks < 35) && (w->kitchen->clean_plates < LVL_HIGH); break;
                 case ROLE_HELPER: {
                     table_t *t = &w->diningroom->tables[w->current_table];
-                    keep_task = (t->state != TABLE_TAKEN && (t->state == TABLE_FREED || t->dirt_level > LVL_NONE) && w->task_ticks < 10);
+                    keep_task = !cash_starving &&
+                                (t->state != TABLE_TAKEN && (t->state == TABLE_FREED || t->dirt_level > LVL_NONE) && w->task_ticks < 10);
                     break;
                 }
                 case ROLE_WAITER: {
                     table_t *t = &w->diningroom->tables[w->current_table];
-                    int ord = (t->state == TABLE_TAKEN && t->dirt_level == LVL_NONE &&
-                               t->food_qty == LVL_NONE && w->kitchen->food_ready[w->current_table] == TR_FALSE);
+                    int ord = (t->state == TABLE_TAKEN && t->food_qty == LVL_NONE &&
+                               w->kitchen->food_ready[w->current_table] == TR_FALSE);
                     int srv = (t->state == TABLE_TAKEN && w->kitchen->food_ready[w->current_table] == TR_TRUE);
                     keep_task = (ord || srv);
                     break;
@@ -209,16 +232,22 @@ void* worker_thread(void *arg) {
 
         // Cassa
         if (w->cashdesk->pending_payments > 0 && w->blackboard->cashier == -1) {
-            int cash_urg = (w->strategia == STRATEGY_PROFIT) ? 105 : 95;
-            int s = valuta_lavoratore(w, ROLE_CASHIER, 0) + cash_urg + (w->cashdesk->pending_payments * 5);
-            if (s > best_score) { best_score = s; best_role = ROLE_CASHIER; best_table = -1; }
+            int val = valuta_lavoratore(w, ROLE_CASHIER, 0);
+            if (w->strategia == STRATEGY_PROFIT || val > 0 || cash_starving) {
+                int cash_urg = cash_starving ? 250 : ((w->strategia == STRATEGY_PROFIT) ? 120 : 80);
+                int s = val + cash_urg + (w->cashdesk->pending_payments * 6);
+                if (s > best_score) { best_score = s; best_role = ROLE_CASHIER; best_table = -1; }
+            }
         }
 
         // Cucina
         if (w->kitchen->clean_plates > LVL_NONE && kitchen_has_work(w) && w->blackboard->cook == -1) {
-            int cook_urg = (w->strategia == STRATEGY_PROFIT) ? 110 : 85;
-            int s = valuta_lavoratore(w, ROLE_COOK, 0) + cook_urg + (w->kitchen->pending_orders * 5);
-            if (s > best_score) { best_score = s; best_role = ROLE_COOK; best_table = -1; }
+            int val = valuta_lavoratore(w, ROLE_COOK, 0);
+            if (w->strategia == STRATEGY_PROFIT || val > 0) {
+                int cook_urg = (w->strategia == STRATEGY_PROFIT) ? 125 : 70;
+                int s = val + cook_urg + (w->kitchen->pending_orders * 6);
+                if (s > best_score) { best_score = s; best_role = ROLE_COOK; best_table = -1; }
+            }
         }
 
         // Lavapiatti
@@ -236,26 +265,34 @@ void* worker_thread(void *arg) {
 
             // Pulizia tavolo
             if (tav->state != TABLE_TAKEN && (tav->state == TABLE_FREED || tav->dirt_level > LVL_NONE) &&
+                (!cash_starving || tav->dirt_level > LVL_NONE) &&
                 w->blackboard->tables[t].cleaner == -1) {
-                int s = valuta_lavoratore(w, ROLE_HELPER, 0) + 100;
+                int clean_urg = (w->strategia == STRATEGY_PROFIT) ? 110 : 80;
+                int s = valuta_lavoratore(w, ROLE_HELPER, 0) + clean_urg;
                 if (s > best_score) { best_score = s; best_role = ROLE_HELPER; best_table = t; }
             }
 
             // Consegna cibo pronto
             if (tav->state == TABLE_TAKEN && w->kitchen->food_ready[t] == TR_TRUE &&
                 w->blackboard->tables[t].waiter == -1) {
-                int srv_urg = (w->strategia == STRATEGY_PROFIT) ? 115 : 90;
-                int s = valuta_lavoratore(w, ROLE_WAITER, 0) + srv_urg;
-                if (s > best_score) { best_score = s; best_role = ROLE_WAITER; best_table = t; }
+                int val = valuta_lavoratore(w, ROLE_WAITER, 0);
+                if (w->strategia == STRATEGY_PROFIT || val > 0) {
+                    int srv_urg = (w->strategia == STRATEGY_PROFIT) ? 130 : 80;
+                    int s = val + srv_urg;
+                    if (s > best_score) { best_score = s; best_role = ROLE_WAITER; best_table = t; }
+                }
             }
 
             // Presa ordine
-            if (tav->state == TABLE_TAKEN && tav->dirt_level == LVL_NONE &&
-                tav->food_qty == LVL_NONE && w->kitchen->food_ready[t] == TR_FALSE &&
+            if (tav->state == TABLE_TAKEN && tav->food_qty == LVL_NONE &&
+                w->kitchen->food_ready[t] == TR_FALSE &&
                 w->blackboard->tables[t].waiter == -1) {
-                int ord_urg = (w->strategia == STRATEGY_PROFIT) ? 95 : 80;
-                int s = valuta_lavoratore(w, ROLE_WAITER, 1) + ord_urg;
-                if (s > best_score) { best_score = s; best_role = ROLE_WAITER; best_table = t; }
+                int val = valuta_lavoratore(w, ROLE_WAITER, 1);
+                if (w->strategia == STRATEGY_PROFIT || val > 0) {
+                    int ord_urg = (w->strategia == STRATEGY_PROFIT) ? 110 : 70;
+                    int s = val + ord_urg;
+                    if (s > best_score) { best_score = s; best_role = ROLE_WAITER; best_table = t; }
+                }
             }
         }
 
